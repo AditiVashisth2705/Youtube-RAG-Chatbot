@@ -1,4 +1,5 @@
 import os
+import uuid
 from bisect import bisect_right
 
 import streamlit as st
@@ -7,10 +8,10 @@ from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_groq import ChatGroq
 from langchain_community.vectorstores import FAISS
-from langchain_core.prompts import PromptTemplate
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
-from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import HumanMessage
+
+from rag_graph import build_graph
 
 st.set_page_config(page_title="Youtube RAG Assistant", page_icon="🎥", layout="centered")
 load_dotenv()
@@ -58,48 +59,19 @@ def build_chunks(text, offsets):
 
 
 # ---------------------------------------------------------------------------
-# RAG chain
+# Retriever + LLM
 # ---------------------------------------------------------------------------
-def format_docs(docs):
-    return "\n\n".join(doc.page_content for doc in docs)
-
-
-def build_rag(chunks):
-    """Build the retriever + LLM chain. The chain returns {"docs", "question", "answer"}."""
+def build_retriever(chunks):
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     vector_store = FAISS.from_documents(chunks, embeddings)
-    retriever = vector_store.as_retriever(
+    return vector_store.as_retriever(
         search_type="mmr",
         search_kwargs={"k": 3, "lambda_mult": 0.5},
     )
 
-    # Model name comes from .env so a retired model never needs a code change
-    llm = ChatGroq(model_name=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), temperature=0.3)
-
-    prompt = PromptTemplate(
-        template="""You are a helpful assistant. Answer only from the provided transcript context.
-If the context is insufficient, just say you do not know the answer.
-{context}
-Question: {question}
-""",
-        input_variables=["context", "question"],
-    )
-
-    answer_chain = (
-        RunnableLambda(lambda x: {"context": format_docs(x["docs"]), "question": x["question"]})
-        | prompt
-        | llm
-        | StrOutputParser()
-    )
-    chain = (
-        RunnableParallel(docs=retriever, question=RunnablePassthrough())
-        | RunnablePassthrough.assign(answer=answer_chain)
-    )
-    return chain, llm
-
 
 # ---------------------------------------------------------------------------
-# Extra features: study material, memory, sources
+# Extra features: study material and sources
 # ---------------------------------------------------------------------------
 def generate_study_material(llm, text):
     """One-time LLM calls on the transcript: summary, study notes, suggested questions."""
@@ -115,19 +87,6 @@ def generate_study_material(llm, text):
     ).content
     questions = [q.strip("-•*0123456789. ").strip() for q in raw.split("\n") if q.strip()][:4]
     return summary, notes, questions
-
-
-def rewrite_query(query, history, llm):
-    """Turn a follow-up like 'why is that?' into a standalone question using recent chat history."""
-    if not history:
-        return query
-    convo = "\n".join(f"{m['role']}: {m['content']}" for m in history)
-    prompt = (
-        "Rewrite the last question as a standalone question using the conversation for context. "
-        "Return only the rewritten question.\n\n"
-        f"Conversation:\n{convo}\n\nLast question: {query}"
-    )
-    return llm.invoke(prompt).content.strip()
 
 
 def make_sources(docs, video_id):
@@ -155,11 +114,12 @@ def show_sources(sources):
 @st.cache_resource(show_spinner="Processing video transcript and building index...")
 def initialize_rag(video_id):
     text, offsets = fetch_transcript(video_id)
-    chain, llm = build_rag(build_chunks(text, offsets))
+    retriever = build_retriever(build_chunks(text, offsets))
+    # Model name comes from .env so a retired model never needs a code change
+    llm = ChatGroq(model_name=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), temperature=0.3)
     summary, notes, questions = generate_study_material(llm, text)
     return {
-        "chain": chain,
-        "llm": llm,
+        "graph": build_graph(llm, retriever, summary, notes),
         "video_id": video_id,
         "summary": summary,
         "notes": notes,
@@ -174,8 +134,38 @@ def ask(question):
     st.session_state.pending_question = question
 
 
-def clear_chat():
+def new_chat():
+    """Empty the screen and start a new LangGraph thread, so the graph forgets the old chat too."""
     st.session_state.messages = []
+    st.session_state.thread_id = str(uuid.uuid4())
+
+
+STEP_LABELS = {
+    "rewrite": "Understanding the question",
+    "retrieve": "Searching the transcript",
+    "grade": "Checking the passages are relevant",
+    "rephrase": "Weak match, rephrasing the search",
+    "generate": "Writing the answer",
+    "overview": "Answering from the video overview",
+    "not_found": "Nothing relevant found",
+}
+
+
+def run_graph(graph, question):
+    """Run the graph, showing each node as it finishes, and return the final state."""
+    config = {"configurable": {"thread_id": st.session_state.thread_id}}
+    inputs = {
+        "question": question,
+        "messages": [HumanMessage(content=question)],
+        "docs": [],      # reset per-question fields, because the checkpointer keeps old values
+        "retries": 0,
+    }
+    with st.status("Thinking...") as status:
+        for update in graph.stream(inputs, config, stream_mode="updates"):
+            for node in update:
+                status.write(f"✅ {STEP_LABELS[node]}")
+        status.update(label="Done", state="complete")
+    return graph.get_state(config).values
 
 
 st.title("🎥 Chat with YouTube Video")
@@ -187,14 +177,14 @@ with st.sidebar:
     process_button = st.button("Process Video", type="primary")
 
 if "messages" not in st.session_state:
-    st.session_state.messages = []
+    new_chat()
 if "rag" not in st.session_state:
     st.session_state.rag = None
 
 if process_button and youtube_url:
     try:
         st.session_state.rag = initialize_rag(extract_video_id(youtube_url))
-        st.session_state.messages = []
+        new_chat()
         st.sidebar.success("Video processed! You can now chat.")
     except Exception as e:
         st.sidebar.error(f"Error: {e}")
@@ -207,7 +197,7 @@ if rag is None:
 with st.sidebar:
     st.video(f"https://www.youtube.com/watch?v={rag['video_id']}")
     st.download_button("⬇️ Download study notes", rag["notes"], file_name="study_notes.md")
-    st.button("🗑️ Clear chat", on_click=clear_chat)
+    st.button("🗑️ Clear chat", on_click=new_chat)
 
 # A question comes either from the chat box or from a clicked suggestion
 typed_query = st.chat_input("Ask something about the video...")
@@ -236,18 +226,17 @@ if user_query:
     with st.chat_message("user"):
         st.markdown(user_query)
 
-    history = st.session_state.messages[-4:]  # taken before adding the new question
     st.session_state.messages.append({"role": "user", "content": user_query})
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            standalone_query = rewrite_query(user_query, history, rag["llm"])
-            result = rag["chain"].invoke(standalone_query)
-            sources = make_sources(result["docs"], rag["video_id"])
+        result = run_graph(rag["graph"], user_query)
+        sources = make_sources(result["docs"], rag["video_id"])
         st.markdown(result["answer"])
-        show_sources(sources)
+        if sources:
+            show_sources(sources)
 
     st.session_state.messages.append(
         {"role": "assistant", "content": result["answer"], "sources": sources}
     )
+
     
