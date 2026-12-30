@@ -3,6 +3,7 @@
 ![Python](https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B?logo=streamlit&logoColor=white)
 ![LangChain](https://img.shields.io/badge/LangChain-RAG-1C3C3C)
+![LangGraph](https://img.shields.io/badge/LangGraph-Workflow-1C3C3C)
 ![FAISS](https://img.shields.io/badge/FAISS-Vector%20Search-0467DF)
 ![Groq](https://img.shields.io/badge/Groq-LLM-F55036)
 
@@ -10,7 +11,7 @@ A Retrieval-Augmented Generation (RAG) chatbot that lets you have a conversation
 
 **Why I built it:** learners often sit through a long video just to find one answer. This app lets them ask the question directly, check the source in the video, and get a summary and study notes without watching everything first.
 
-Built with Streamlit, LangChain, FAISS and Groq. Tested with real users (see User Testing below).
+Built with Streamlit, LangChain, LangGraph, FAISS and Groq. Tested with real users (see User Testing below).
 
 ---
 
@@ -26,11 +27,15 @@ Built with Streamlit, LangChain, FAISS and Groq. Tested with real users (see Use
 
 | ⏱️ **Clickable Source Timestamps** | 🧠 **Conversational Memory** |
 |---|---|
-| Every answer shows the transcript passages it used, each linked to that exact moment in the video. | Follow-ups like "why does he say that?" are rewritten into standalone questions before retrieval. |
+| Every answer shows the transcript passages it used, each linked to that exact moment in the video. | Chat history is kept in LangGraph state, and follow-ups are rewritten into standalone questions before retrieval. |
 
 | 📌 **Summary, Study Notes & Suggested Questions** | ⚡ **Cached Processing** |
 |---|---|
 | A 5-point summary, downloadable markdown notes, and clickable starter questions are generated once per video. | A video is indexed once and reused, so asking more questions never re-processes the transcript. |
+
+| 🔀 **Question Routing** | 🔁 **Self-Checking Retrieval** |
+|---|---|
+| Whole-video questions are answered from the summary and notes; specific ones search the transcript. | Retrieved passages are graded. A weak search is rephrased and retried once before the bot says it couldn't find the answer. |
 
 ---
 
@@ -45,12 +50,16 @@ graph TD
     E --> F[(FAISS Vector Store)]
     C --> S[Summary, Study Notes<br/>and Suggested Questions]
 
-    Q[User question] --> R[Rewrite follow-up as<br/>standalone question]
-    R --> G[MMR Retriever<br/>top-3 chunks]
+    Q[User question] --> R[rewrite:<br/>standalone question + route]
+    R -->|overview| O[overview:<br/>answer from summary and notes]
+    R -->|detail| G[retrieve:<br/>MMR top-3 chunks]
     F --> G
-    G --> H[Prompt with context and question]
-    H --> I[Groq LLM]
-    I --> J[Answer with timestamp sources]
+    S --> O
+    G --> V{grade:<br/>relevant?}
+    V -->|yes| H[generate:<br/>grounded answer with timestamps]
+    V -->|no, first time| P[rephrase]
+    P --> G
+    V -->|still no| N[not_found]
 ```
 
 ---
@@ -61,10 +70,10 @@ graph TD
 2. **Transcript fetching:** captions are fetched with the YouTube Transcript API. For every caption line, the app remembers its position in the text and its time in the video. A video without captions shows a clear error in the sidebar.
 3. **Chunking:** the transcript is split into ~1000-character chunks with 200-character overlap, so an idea split across two chunks keeps its context. Each chunk is tagged with the video time where it starts.
 4. **Embedding and indexing:** each chunk becomes a vector using `all-MiniLM-L6-v2` and is stored in a **FAISS** index for fast similarity search.
-5. **Query rewriting (memory):** the retriever has no memory of the chat, so a follow-up such as "why?" would find nothing useful. The last few messages are used to rewrite the question into a standalone one first.
-6. **Retrieval:** the **top 3** chunks are fetched with **MMR (Maximal Marginal Relevance)**, which balances relevance with diversity and avoids three near-duplicate chunks.
-7. **Answer generation:** the chunks and the question go into a prompt for a Groq-hosted model, which is instructed to answer **only** from the context and to say it doesn't know when the context is insufficient.
-8. **Sources:** the retrieved chunks are shown under the answer, each with a `m:ss` link that opens the video at that moment.
+5. **LangGraph workflow:** each question runs through a `StateGraph` (in `rag_graph.py`). The nodes share a typed state, and conditional edges decide which node runs next.
+6. **Memory and rewriting:** a `MemorySaver` checkpointer keeps the chat history for each `thread_id`. A follow-up such as "why?" is rewritten into a standalone question, then classified as an overview or a detail question.
+7. **Retrieval and grading:** for detail questions, the **top 3** chunks are fetched with **MMR (Maximal Marginal Relevance)** and graded for relevance. If they fail, the query is rephrased and searched once more.
+8. **Answer and sources:** the Groq-hosted model is instructed to answer **only** from the context. The retrieved chunks are shown under the answer, each with a `m:ss` link that opens the video at that moment.
 9. **Study material:** once per video, the app generates a summary, study notes and suggested questions from the transcript.
 
 ---
@@ -74,7 +83,8 @@ graph TD
 | Component | Technology |
 |---|---|
 | Web Framework | [Streamlit](https://streamlit.io/) |
-| Orchestration | [LangChain](https://www.langchain.com/) (LCEL: `RunnableParallel`, `RunnablePassthrough`, `RunnableLambda`) |
+| Workflow | [LangGraph](https://langchain-ai.github.io/langgraph/) (`StateGraph`, conditional edges, `MemorySaver`) |
+| Components | [LangChain](https://www.langchain.com/) (retriever, text splitter, model wrappers) |
 | LLM | [Groq](https://groq.com/) via `langchain-groq` (model set in `.env`) |
 | Embeddings | HuggingFace `all-MiniLM-L6-v2` via `langchain-huggingface` |
 | Vector Store | [FAISS](https://github.com/facebookresearch/faiss) |
@@ -86,7 +96,8 @@ graph TD
 
 ```
 Youtube-RAG-Chatbot/
-├── YtChatbot.py        # Main application: UI, RAG pipeline, chat logic
+├── YtChatbot.py        # Main application: UI, transcript processing, chat
+├── rag_graph.py        # LangGraph workflow: state, nodes and edges
 ├── requirements.txt    # Python dependencies
 ├── .env                # Environment variables (API keys), not committed
 ├── .gitignore
@@ -170,7 +181,9 @@ I asked **3 people** (classmates and friends) to try the app without any help fr
 
 - Needs a video with **English captions**. Videos without captions can't be processed.
 - Auto-generated captions can contain mistakes, and answers are only as accurate as the captions.
-- The summary, notes and suggested questions use only the first ~8,000 characters of the transcript, so for long videos they cover the beginning. Chat answers are not affected, since they search the whole transcript.
+- The summary, notes and suggested questions use only the first ~8,000 characters of the transcript, so for long videos they cover the beginning. Specific questions search the whole transcript, but whole-video questions are answered from this summary and notes.
+- Routing and grading add LLM calls, so each answer is slower and uses more of the Groq rate limit.
+- Chat memory is held in RAM and is lost when the app restarts.
 
 ---
 
